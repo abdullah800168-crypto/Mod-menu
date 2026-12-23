@@ -5,10 +5,11 @@
 #include <GLES3/gl3.h>
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
-#include "dobby.h"
 #include <atomic>
 #include <thread>
 #include <chrono>
+#include <cstring>
+#include <sys/mman.h>
 
 #define LOG_TAG "CD_PANEL"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -37,7 +38,6 @@ static void RenderPanel() {
     if (!imguiReady.load()) return;
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
-
     ImGui::SetNextWindowSize(ImVec2(340, 460), ImGuiCond_FirstUseEver);
     ImGui::Begin("CD PANEL MODS");
     ImGui::Checkbox("Master Enable", &features.master);
@@ -53,14 +53,13 @@ static void RenderPanel() {
     ImGui::Checkbox("No Recoil", &features.noRecoil);
     ImGui::Checkbox("CD Bypass", &features.cdBypass);
     ImGui::End();
-
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 }
 
 static EGLBoolean HookedSwap(EGLDisplay d, EGLSurface s) {
-    if (!imguiReady.load()) {
-        if (eglGetCurrentContext() != EGL_NO_CONTEXT) InitImGui();
+    if (!imguiReady.load() && eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        InitImGui();
     }
     RenderPanel();
     return origSwap ? origSwap(d, s) : EGL_TRUE;
@@ -72,12 +71,19 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
         while (true) {
             void* egl = dlopen("libEGL.so", RTLD_NOW);
             if (egl) {
-                void* sym = dlsym(egl, "eglSwapBuffers");
+                PFN_eglSwapBuffers sym = (PFN_eglSwapBuffers)dlsym(egl, "eglSwapBuffers");
                 if (sym) {
-                    if (DobbyHook(sym, (void*)HookedSwap, (void**)&origSwap) == 0) {
-                        LOGI("DobbyHook installed");
-                        break;
-                    }
+                    origSwap = sym;
+                    uintptr_t addr = (uintptr_t)sym;
+                    uint8_t patch[16] = {0x50, 0x00, 0x00, 0x58, 0x00, 0x02, 0x1F, 0xD6};
+                    uintptr_t target = (uintptr_t)&HookedSwap;
+                    std::memcpy(patch + 8, &target, 8);
+                    uintptr_t page = addr & ~0xFFFULL;
+                    mprotect((void*)page, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
+                    std::memcpy((void*)addr, patch, 16);
+                    __builtin___clear_cache((char*)addr, (char*)(addr + 16));
+                    LOGI("Hook installed at %p", (void*)addr);
+                    break;
                 }
             }
             std::this_thread::sleep_for(std::chrono::seconds(1));
